@@ -1,0 +1,25 @@
+# Temporary files
+tmp/
+*.pyc
+__pycache__/
+.venv/
+
+# Output files
+output_*.mp4
+
+# Data files
+data/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+run.log

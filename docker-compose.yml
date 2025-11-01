@@ -1,0 +1,21 @@
+services:
+  stereo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: video2sbs-hiend:cuda12.1
+    container_name: video2sbs
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      # Tweaks
+      - TORCH_CUDA_ARCH_LIST=8.6;8.0;7.5  # 3090=8.6, A100=8.0, T4=7.5
+      - HF_HOME=/workspace/.cache/hf
+    volumes:
+      - ./data:/data           # put your input videos here
+      - ./out:/out             # outputs go here
+      - ./app:/workspace/app   # pipeline code
+    working_dir: /workspace
+    shm_size: 16gb
+    command: ["bash", "-lc", "python -m app.main --help"]

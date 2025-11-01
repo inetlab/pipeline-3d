@@ -1,0 +1,51 @@
+[project]
+name = "3d-pipeline"
+version = "0.1.0"
+description = "2D to 3D stereo video conversion pipeline"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Core ML
+    "torch",
+    "torchvision",
+    "xformers",
+
+    # Depth estimation
+    "depth-anything-v2",
+    "timm",
+    "torchmetrics",
+
+    # Image processing
+    "numpy",
+    "opencv-python",
+    "pillow",
+    "imageio",
+    "imageio-ffmpeg",
+    "scikit-image",
+    "scikit-learn",
+
+    # Utilities
+    "einops",
+    "rich",
+    "tqdm",
+    "scipy",
+    "addict",
+    "requests",
+    "pyyaml",
+    "click",
+    "pydantic",
+    "numba",
+    "matplotlib",
+]
+
+[tool.uv]
+# PyTorch with CUDA 12.1
+index-strategy = "unsafe-best-match"
+extra-index-url = ["https://download.pytorch.org/whl/cu121"]
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
