@@ -17,6 +17,8 @@ from PIL import Image
 from tqdm import tqdm
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+import queue
 
 
 def stream_frames_from_video(video_path: Path, chunk_size: int = 200) -> Iterator[Tuple[int, np.ndarray]]:
@@ -179,6 +181,11 @@ def stream_process_to_ffmpeg(
     if total_frames:
         print(f"Total frames: {total_frames}, Chunks: {total_chunks}")
 
+    # Pre-compute base meshgrid (reused for all frames - major optimization!)
+    print("Pre-computing base meshgrid...")
+    base_map_x, base_map_y = np.meshgrid(np.arange(orig_w, dtype=np.float32),
+                                         np.arange(orig_h, dtype=np.float32))
+
     # Start ffmpeg process for output (accept raw SBS frames via pipe)
     ffmpeg_cmd = [
         'ffmpeg', '-y',
@@ -205,6 +212,30 @@ def stream_process_to_ffmpeg(
 
     chunk_idx = 0
     total_frames_processed = 0
+
+    # Async depth map saving queue
+    depth_save_queue = queue.Queue(maxsize=100)
+    depth_saver_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="depth_saver")
+
+    def depth_saver_worker():
+        """Background thread to save depth maps asynchronously"""
+        while True:
+            item = depth_save_queue.get()
+            if item is None:  # Poison pill to stop
+                break
+            idx, depth_arr = item
+            Image.fromarray(depth_arr).save(depth_dir / f'{idx:06d}.png', compress_level=1)
+            depth_save_queue.task_done()
+
+    # Start depth saver threads
+    depth_saver_threads = []
+    for _ in range(4):
+        t = threading.Thread(target=depth_saver_worker, daemon=True)
+        t.start()
+        depth_saver_threads.append(t)
+
+    # cv2.remap thread pool
+    remap_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="remap")
 
     try:
         # Process video in chunks
@@ -258,35 +289,37 @@ def stream_process_to_ffmpeg(
 
                     # Process each frame in the batch immediately
                     print(f"    [SYNTH] Synthesizing and piping {len(batch)} frames...", flush=True)
-                    for j, (idx, frame) in enumerate(zip(frame_indices, frames)):
+
+                    # Prepare remap tasks for parallel execution
+                    def process_single_frame(j, idx, frame, depth_tensor):
+                        """Process single frame: normalize, save depth async, remap"""
                         # Step 2: Normalize depth map
-                        depth = depth_batch[j, 0]  # [H, W]
-                        d_min = depth.min()
-                        d_max = depth.max()
+                        d_min = depth_tensor.min()
+                        d_max = depth_tensor.max()
 
                         # Handle edge case where depth is constant
                         if d_max - d_min < 1e-8:
-                            depth_normalized = torch.zeros_like(depth)
+                            depth_normalized = torch.zeros_like(depth_tensor)
                         else:
-                            depth_normalized = (depth - d_min) / (d_max - d_min)
+                            depth_normalized = (depth_tensor - d_min) / (d_max - d_min)
 
-                        # Save depth map
+                        # Convert to numpy
                         depth_np = depth_normalized.cpu().numpy()
                         # Replace any NaN/Inf with 0
                         depth_np = np.nan_to_num(depth_np, nan=0.0, posinf=1.0, neginf=0.0)
                         depth_np = np.clip(depth_np, 0.0, 1.0)
+
+                        # Save depth map asynchronously (non-blocking)
                         depth_arr = (depth_np * 65535.0).astype('uint16')
-                        Image.fromarray(depth_arr).save(depth_dir / f'{idx:06d}.png', compress_level=1)
+                        depth_save_queue.put((idx, depth_arr))
 
                         # Step 3: Synthesize right-eye view
                         depth_np = depth_np.astype(np.float32) + 1e-8
-
-                        h, w = depth_np.shape
                         disp = baseline_px * (1.0 - depth_np)
 
-                        map_x, map_y = np.meshgrid(np.arange(w), np.arange(h))
-                        map_x = (map_x - disp).astype(np.float32)
-                        map_y = map_y.astype(np.float32)
+                        # Use pre-computed base_map_x/y - just subtract displacement!
+                        map_x = base_map_x - disp
+                        map_y = base_map_y  # No change in y
 
                         right = cv2.remap(frame, map_x, map_y,
                                          interpolation=cv2.INTER_LINEAR,
@@ -296,13 +329,20 @@ def stream_process_to_ffmpeg(
                         # Step 4: Create SBS frame
                         sbs = np.concatenate([frame, right], axis=1)
 
-                        # Step 5: Pipe to ffmpeg
+                        return idx, sbs
+
+                    # Parallel remap execution
+                    remap_futures = []
+                    for j, (idx, frame) in enumerate(zip(frame_indices, frames)):
+                        depth_tensor = depth_batch[j, 0]  # [H, W]
+                        future = remap_executor.submit(process_single_frame, j, idx, frame, depth_tensor)
+                        remap_futures.append(future)
+
+                    # Collect results and pipe to ffmpeg (must be in order!)
+                    for future in remap_futures:
+                        idx, sbs = future.result()
                         ffmpeg_process.stdin.write(sbs.tobytes())
                         total_frames_processed += 1
-
-                        # Clear intermediate variables to free memory
-                        del depth, depth_normalized, depth_np, depth_arr
-                        del map_x, map_y, right, sbs
 
                     print(f"    [SYNTH] Done, piped {len(batch)} frames", flush=True)
 
@@ -320,8 +360,22 @@ def stream_process_to_ffmpeg(
 
             chunk_idx += 1
 
+        # Wait for depth savers to finish
+        print(f"\n[FINALIZE] Waiting for depth map saving to complete...", flush=True)
+        depth_save_queue.join()  # Wait for all depth saves to complete
+
+        # Stop depth saver threads
+        for _ in range(4):
+            depth_save_queue.put(None)  # Poison pill
+        for t in depth_saver_threads:
+            t.join()
+
+        # Shutdown executors
+        remap_executor.shutdown(wait=True)
+        depth_saver_executor.shutdown(wait=True)
+
         # Close ffmpeg stdin to signal end of input
-        print(f"\n[FINALIZE] Closing ffmpeg stdin...", flush=True)
+        print(f"[FINALIZE] Closing ffmpeg stdin...", flush=True)
         ffmpeg_process.stdin.close()
         print(f"[FINALIZE] Waiting for ffmpeg to finish encoding...", flush=True)
         ffmpeg_process.wait()
@@ -335,9 +389,15 @@ def stream_process_to_ffmpeg(
         print(f"Total frames processed: {total_frames_processed}")
 
     except BrokenPipeError as e:
+        # Cleanup on error
+        remap_executor.shutdown(wait=False, cancel_futures=True)
+        depth_saver_executor.shutdown(wait=False, cancel_futures=True)
         ffmpeg_process.kill()
         raise RuntimeError(f"ffmpeg process crashed (BrokenPipe)") from e
     except Exception as e:
+        # Cleanup on error
+        remap_executor.shutdown(wait=False, cancel_futures=True)
+        depth_saver_executor.shutdown(wait=False, cancel_futures=True)
         ffmpeg_process.kill()
         raise
     finally:
