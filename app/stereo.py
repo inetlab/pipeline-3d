@@ -86,31 +86,58 @@ def synthesize_right_eye(frames_dir: Path, depth_dir: Path, right_dir: Path, bas
 
 
 def pack_sbs(left_dir: Path, right_dir: Path, out_dir: Path):
-    """Pack left/right frames into side-by-side format with parallel processing"""
+    """Pack left/right frames into side-by-side format with optimized parallel processing"""
+    import numpy as np
+
     out_dir.mkdir(parents=True, exist_ok=True)
 
     left_frames = sorted(glob.glob(str(left_dir / '*.png')))
     print(f"Packing {len(left_frames)} SBS frames")
 
-    def pack_single_frame(lf):
-        """Load left+right, pack into SBS, save"""
+    # Step 1: Load all frames in parallel
+    print("Loading left and right frames into RAM...")
+
+    def load_pair(lf):
+        """Load left and right frames"""
         name = Path(lf).stem
-        left = Image.open(lf).convert('RGB')
-        right = Image.open(right_dir / f'{name}.png').convert('RGB')
+        left = np.array(Image.open(lf).convert('RGB'))
+        right = np.array(Image.open(right_dir / f'{name}.png').convert('RGB'))
 
-        if left.size != right.size:
-            right = right.resize(left.size, Image.BICUBIC)
+        # Resize right if needed
+        if left.shape != right.shape:
+            right_img = Image.fromarray(right)
+            right_img = right_img.resize((left.shape[1], left.shape[0]), Image.BICUBIC)
+            right = np.array(right_img)
 
-        w, h = left.size
-        out = Image.new('RGB', (w * 2, h))
-        out.paste(left, (0, 0))
-        out.paste(right, (w, 0))
-        out.save(out_dir / f'{name}.png', compress_level=1)
+        return (name, left, right)
 
-    # Parallel packing (I/O + PIL operations, threads OK)
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        loaded_frames = list(tqdm(
+            executor.map(load_pair, left_frames),
+            total=len(left_frames),
+            desc="Loading frames"
+        ))
+
+    # Step 2: Pack frames using numpy (fast)
+    print("Packing SBS frames...")
+    packed_frames = []
+
+    for name, left, right in tqdm(loaded_frames, desc="Packing"):
+        # Use numpy concatenation (much faster than PIL paste)
+        sbs = np.concatenate([left, right], axis=1)
+        packed_frames.append((name, sbs))
+
+    # Step 3: Save all frames in parallel
+    print("Saving SBS frames...")
+
+    def save_sbs(item):
+        """Save SBS frame"""
+        name, sbs = item
+        Image.fromarray(sbs).save(out_dir / f'{name}.png', compress_level=1)
+
     with ThreadPoolExecutor(max_workers=8) as executor:
         list(tqdm(
-            executor.map(pack_single_frame, left_frames),
-            total=len(left_frames),
-            desc="Packing SBS"
+            executor.map(save_sbs, packed_frames),
+            total=len(packed_frames),
+            desc="Saving SBS"
         ))
