@@ -1,24 +1,48 @@
 import glob
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image
 import cv2
 from tqdm import tqdm
 
 def synthesize_right_eye(frames_dir: Path, depth_dir: Path, right_dir: Path, baseline_px: int):
-    """Synthesize right-eye view via backward warping"""
+    """Synthesize right-eye view via backward warping with parallel processing"""
     right_dir.mkdir(parents=True, exist_ok=True)
 
     frames = sorted(glob.glob(str(frames_dir / '*.png')))
     print(f"Synthesizing {len(frames)} right-eye frames (baseline={baseline_px}px)")
 
-    for fp in tqdm(frames, desc="Right-eye synthesis"):
+    # Step 1: Preload all RGB frames and depth maps into RAM
+    print("Preloading RGB frames and depth maps into RAM...")
+
+    def load_frame_and_depth(fp):
+        """Load RGB and depth map from disk"""
         name = Path(fp).stem
         rgb = np.array(Image.open(fp).convert('RGB'))
         d16 = np.array(Image.open(depth_dir / f'{name}.png')).astype(np.float32)
         d = d16 / 65535.0 + 1e-8
+        return (name, rgb, d)
 
+    # Parallel loading (I/O bound, threads are fine)
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        preloaded_data = list(tqdm(
+            executor.map(load_frame_and_depth, frames),
+            total=len(frames),
+            desc="Loading frames+depth"
+        ))
+
+    print(f"Loaded {len(preloaded_data)} frames into RAM")
+
+    # Step 2: Process all frames (compute right-eye views)
+    print("Computing right-eye views...")
+    results = []
+
+    def process_frame(item):
+        """Compute right-eye view via backward warping"""
+        name, rgb, d = item
         h, w = d.shape
+
         # Disparity: baseline_px * (1 - depth)
         disp = baseline_px * (1.0 - d)
 
@@ -33,18 +57,43 @@ def synthesize_right_eye(frames_dir: Path, depth_dir: Path, right_dir: Path, bas
         # Hole mask
         mask = (right.sum(axis=-1) == 0).astype(np.uint8) * 255
 
-        Image.fromarray(right).save(right_dir / f'{name}.png')
-        Image.fromarray(mask).save(right_dir / f'{name}_mask.png')
+        return (name, right, mask)
+
+    # Parallel processing (CPU-bound cv2.remap, threads OK due to C++ backend)
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        results = list(tqdm(
+            executor.map(process_frame, preloaded_data),
+            total=len(preloaded_data),
+            desc="Right-eye synthesis"
+        ))
+
+    # Step 3: Save all results to disk
+    print("Saving right-eye frames and masks to disk...")
+
+    def save_result(item):
+        """Save right-eye frame and mask"""
+        name, right, mask = item
+        Image.fromarray(right).save(right_dir / f'{name}.png', compress_level=1)
+        Image.fromarray(mask).save(right_dir / f'{name}_mask.png', compress_level=1)
+
+    # Parallel saving (I/O bound)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(tqdm(
+            executor.map(save_result, results),
+            total=len(results),
+            desc="Saving frames"
+        ))
 
 
 def pack_sbs(left_dir: Path, right_dir: Path, out_dir: Path):
-    """Pack left/right frames into side-by-side format"""
+    """Pack left/right frames into side-by-side format with parallel processing"""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     left_frames = sorted(glob.glob(str(left_dir / '*.png')))
     print(f"Packing {len(left_frames)} SBS frames")
 
-    for lf in tqdm(left_frames, desc="Packing SBS"):
+    def pack_single_frame(lf):
+        """Load left+right, pack into SBS, save"""
         name = Path(lf).stem
         left = Image.open(lf).convert('RGB')
         right = Image.open(right_dir / f'{name}.png').convert('RGB')
@@ -56,4 +105,12 @@ def pack_sbs(left_dir: Path, right_dir: Path, out_dir: Path):
         out = Image.new('RGB', (w * 2, h))
         out.paste(left, (0, 0))
         out.paste(right, (w, 0))
-        out.save(out_dir / f'{name}.png')
+        out.save(out_dir / f'{name}.png', compress_level=1)
+
+    # Parallel packing (I/O + PIL operations, threads OK)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(tqdm(
+            executor.map(pack_single_frame, left_frames),
+            total=len(left_frames),
+            desc="Packing SBS"
+        ))
