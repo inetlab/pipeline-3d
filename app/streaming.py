@@ -15,6 +15,8 @@ from typing import Iterator, Tuple
 import torch
 from PIL import Image
 from tqdm import tqdm
+import sys
+import threading
 
 
 def stream_frames_from_video(video_path: Path, chunk_size: int = 200) -> Iterator[Tuple[int, np.ndarray]]:
@@ -50,7 +52,7 @@ def stream_frames_from_video(video_path: Path, chunk_size: int = 200) -> Iterato
     except (KeyError, ValueError):
         total_frames = None
 
-    # Start ffmpeg pipe
+    # Start ffmpeg pipe (redirect stderr to avoid blocking)
     cmd = [
         'ffmpeg', '-i', str(video_path),
         '-f', 'rawvideo',
@@ -58,35 +60,37 @@ def stream_frames_from_video(video_path: Path, chunk_size: int = 200) -> Iterato
         '-'
     ]
 
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # Use DEVNULL for stderr to prevent buffer blocking
+    with open('/dev/null', 'w') as devnull:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=devnull)
 
-    frame_idx = 0
-    chunk = []
-    frame_size = width * height * 3
+        frame_idx = 0
+        chunk = []
+        frame_size = width * height * 3
 
-    try:
-        while True:
-            raw_frame = process.stdout.read(frame_size)
-            if len(raw_frame) != frame_size:
-                break  # End of video
+        try:
+            while True:
+                raw_frame = process.stdout.read(frame_size)
+                if len(raw_frame) != frame_size:
+                    break  # End of video
 
-            # Convert to numpy array
-            frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape((height, width, 3))
-            chunk.append((frame_idx, frame))
-            frame_idx += 1
+                # Convert to numpy array
+                frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape((height, width, 3))
+                chunk.append((frame_idx, frame))
+                frame_idx += 1
 
-            # Yield chunk when full
-            if len(chunk) >= chunk_size:
+                # Yield chunk when full
+                if len(chunk) >= chunk_size:
+                    yield chunk
+                    chunk = []
+
+            # Yield remaining frames
+            if chunk:
                 yield chunk
-                chunk = []
 
-        # Yield remaining frames
-        if chunk:
-            yield chunk
-
-    finally:
-        process.stdout.close()
-        process.wait()
+        finally:
+            process.stdout.close()
+            process.wait()
 
 
 def stream_process_to_ffmpeg(
@@ -119,8 +123,31 @@ def stream_process_to_ffmpeg(
     """
     from depth_anything_v2.dpt import DepthAnythingV2
     import cv2
+    import json
 
     depth_dir.mkdir(parents=True, exist_ok=True)
+
+    # Get video info first
+    probe_cmd = [
+        'ffprobe', '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,nb_frames',
+        '-of', 'json',
+        str(video_path)
+    ]
+    probe_result = subprocess.check_output(probe_cmd)
+    info = json.loads(probe_result)['streams'][0]
+
+    orig_w = int(info['width'])
+    orig_h = int(info['height'])
+
+    # Try to get total frames for progress bar
+    try:
+        total_frames = int(info['nb_frames'])
+        total_chunks = (total_frames + chunk_size - 1) // chunk_size
+    except (KeyError, ValueError):
+        total_frames = None
+        total_chunks = None
 
     # Load depth model
     print("Loading Depth-Anything-V2 model...")
@@ -133,11 +160,6 @@ def stream_process_to_ffmpeg(
         map_location='cpu'
     ))
     model = model.to(device).eval()
-
-    # Get first frame to determine dimensions
-    first_chunk = next(stream_frames_from_video(video_path, chunk_size=1))
-    _, first_frame = first_chunk[0]
-    orig_h, orig_w = first_frame.shape[:2]
 
     # Calculate inference resolution
     aspect = orig_w / orig_h
@@ -154,6 +176,8 @@ def stream_process_to_ffmpeg(
 
     print(f"Original: {orig_w}x{orig_h}, Inference: {infer_w}x{infer_h}")
     print(f"Output SBS: {orig_w*2}x{orig_h}")
+    if total_frames:
+        print(f"Total frames: {total_frames}, Chunks: {total_chunks}")
 
     # Start ffmpeg process for output (accept raw SBS frames via pipe)
     ffmpeg_cmd = [
@@ -169,25 +193,45 @@ def stream_process_to_ffmpeg(
         str(output_path)
     ]
 
-    ffmpeg_process = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # Thread to consume stderr to prevent blocking
+    def consume_stderr(process):
+        for line in iter(process.stderr.readline, b''):
+            pass  # Discard stderr output
+        process.stderr.close()
+
+    ffmpeg_process = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**8)
+    stderr_thread = threading.Thread(target=consume_stderr, args=(ffmpeg_process,), daemon=True)
+    stderr_thread.start()
+
+    chunk_idx = 0
+    total_frames_processed = 0
 
     try:
         # Process video in chunks
-        for chunk in tqdm(stream_frames_from_video(video_path, chunk_size), desc="Processing chunks"):
-            # Extract frames from chunk
-            frame_indices = [idx for idx, _ in chunk]
-            frames = [frame for _, frame in chunk]
+        for chunk in tqdm(stream_frames_from_video(video_path, chunk_size),
+                         desc="Processing chunks",
+                         total=total_chunks,
+                         unit="chunk"):
+            chunk_start_frame = chunk[0][0] if chunk else -1
+            chunk_end_frame = chunk[-1][0] if chunk else -1
+            print(f"\n[CHUNK {chunk_idx}] Processing frames {chunk_start_frame}-{chunk_end_frame} ({len(chunk)} frames)", flush=True)
 
-            # Step 1: Depth estimation
-            depth_maps = []
-
+            # Process frames in batches within the chunk
             with torch.inference_mode():
-                for i in range(0, len(frames), batch_size):
-                    batch_frames = frames[i:i + batch_size]
+                for i in range(0, len(chunk), batch_size):
+                    batch = chunk[i:i + batch_size]
+                    frame_indices = [idx for idx, _ in batch]
+                    frames = [frame for _, frame in batch]
 
+                    batch_start = frame_indices[0]
+                    batch_end = frame_indices[-1]
+                    print(f"  [BATCH] Frames {batch_start}-{batch_end} ({len(batch)} frames)", flush=True)
+
+                    # Step 1: Depth estimation for batch
+                    print(f"    [DEPTH] Estimating depth...", flush=True)
                     # Resize and convert to tensor
                     batch_tensors = []
-                    for frame in batch_frames:
+                    for frame in frames:
                         frame_pil = Image.fromarray(frame)
                         frame_resized = frame_pil.resize((infer_w, infer_h), Image.BILINEAR)
                         frame_np = np.array(frame_resized).astype(np.float32) / 255.0
@@ -200,7 +244,10 @@ def stream_process_to_ffmpeg(
                     with torch.amp.autocast('cuda'):
                         depth_batch = model(batch_tensor)
 
+                    print(f"    [DEPTH] Done", flush=True)
+
                     # Upscale to original resolution
+                    print(f"    [UPSCALE] Upscaling depth to {orig_w}x{orig_h}...", flush=True)
                     depth_batch = depth_batch.unsqueeze(1)  # [B, 1, H, W]
                     depth_batch = torch.nn.functional.interpolate(
                         depth_batch,
@@ -209,46 +256,74 @@ def stream_process_to_ffmpeg(
                         align_corners=False
                     )
 
-                    # Normalize each depth map
-                    for j, depth in enumerate(depth_batch):
-                        d = depth[0]  # [H, W]
-                        d_min = d.min()
-                        d_max = d.max()
-                        d = (d - d_min) / (d_max - d_min + 1e-8)
-                        depth_maps.append(d.cpu())
+                    # Process each frame in the batch immediately
+                    print(f"    [SYNTH] Synthesizing and piping {len(batch)} frames...", flush=True)
+                    for j, (idx, frame) in enumerate(zip(frame_indices, frames)):
+                        # Step 2: Normalize depth map
+                        depth = depth_batch[j, 0]  # [H, W]
+                        d_min = depth.min()
+                        d_max = depth.max()
 
-            # Step 2: Save depth maps
-            for idx, depth in zip(frame_indices, depth_maps):
-                depth_np = depth.numpy()
-                depth_np = np.clip(depth_np, 0.0, 1.0)  # Clamp to [0, 1]
-                depth_arr = (depth_np * 65535.0).astype('uint16')
-                Image.fromarray(depth_arr).save(depth_dir / f'{idx:06d}.png', compress_level=1)
+                        # Handle edge case where depth is constant
+                        if d_max - d_min < 1e-8:
+                            depth_normalized = torch.zeros_like(depth)
+                        else:
+                            depth_normalized = (depth - d_min) / (d_max - d_min)
 
-            # Step 3: Synthesize right-eye views (in memory)
-            for frame, depth in zip(frames, depth_maps):
-                depth_np = depth.numpy().astype(np.float32) + 1e-8
+                        # Save depth map
+                        depth_np = depth_normalized.cpu().numpy()
+                        # Replace any NaN/Inf with 0
+                        depth_np = np.nan_to_num(depth_np, nan=0.0, posinf=1.0, neginf=0.0)
+                        depth_np = np.clip(depth_np, 0.0, 1.0)
+                        depth_arr = (depth_np * 65535.0).astype('uint16')
+                        Image.fromarray(depth_arr).save(depth_dir / f'{idx:06d}.png', compress_level=1)
 
-                # Backward warp
-                h, w = depth_np.shape
-                disp = baseline_px * (1.0 - depth_np)
+                        # Step 3: Synthesize right-eye view
+                        depth_np = depth_np.astype(np.float32) + 1e-8
 
-                map_x, map_y = np.meshgrid(np.arange(w), np.arange(h))
-                map_x = (map_x - disp).astype(np.float32)
-                map_y = map_y.astype(np.float32)
+                        h, w = depth_np.shape
+                        disp = baseline_px * (1.0 - depth_np)
 
-                right = cv2.remap(frame, map_x, map_y,
-                                 interpolation=cv2.INTER_LINEAR,
-                                 borderMode=cv2.BORDER_CONSTANT,
-                                 borderValue=0)
+                        map_x, map_y = np.meshgrid(np.arange(w), np.arange(h))
+                        map_x = (map_x - disp).astype(np.float32)
+                        map_y = map_y.astype(np.float32)
 
-                # Step 4: Create SBS frame (numpy concatenation)
-                sbs = np.concatenate([frame, right], axis=1)
+                        right = cv2.remap(frame, map_x, map_y,
+                                         interpolation=cv2.INTER_LINEAR,
+                                         borderMode=cv2.BORDER_CONSTANT,
+                                         borderValue=0)
 
-                # Step 5: Pipe to ffmpeg
-                ffmpeg_process.stdin.write(sbs.tobytes())
+                        # Step 4: Create SBS frame
+                        sbs = np.concatenate([frame, right], axis=1)
+
+                        # Step 5: Pipe to ffmpeg
+                        ffmpeg_process.stdin.write(sbs.tobytes())
+                        total_frames_processed += 1
+
+                        # Clear intermediate variables to free memory
+                        del depth, depth_normalized, depth_np, depth_arr
+                        del map_x, map_y, right, sbs
+
+                    print(f"    [SYNTH] Done, piped {len(batch)} frames", flush=True)
+
+                    # Clear batch tensors
+                    del batch_tensor, batch_tensors, depth_batch, frames
+
+            # Flush stdin after each chunk to prevent buffering issues
+            print(f"[CHUNK {chunk_idx}] Flushing ffmpeg stdin...", flush=True)
+            ffmpeg_process.stdin.flush()
+            print(f"[CHUNK {chunk_idx}] Done, total frames processed: {total_frames_processed}", flush=True)
+
+            # Clear GPU cache after each chunk
+            if device == 'cuda':
+                torch.cuda.empty_cache()
+
+            chunk_idx += 1
 
         # Close ffmpeg stdin to signal end of input
+        print(f"\n[FINALIZE] Closing ffmpeg stdin...", flush=True)
         ffmpeg_process.stdin.close()
+        print(f"[FINALIZE] Waiting for ffmpeg to finish encoding...", flush=True)
         ffmpeg_process.wait()
 
         if ffmpeg_process.returncode != 0:
@@ -257,10 +332,14 @@ def stream_process_to_ffmpeg(
         print(f"\n✓ Streaming pipeline completed successfully!")
         print(f"Output: {output_path}")
         print(f"Depth maps saved to: {depth_dir}")
+        print(f"Total frames processed: {total_frames_processed}")
 
+    except BrokenPipeError as e:
+        ffmpeg_process.kill()
+        raise RuntimeError(f"ffmpeg process crashed (BrokenPipe)") from e
     except Exception as e:
         ffmpeg_process.kill()
-        raise e
+        raise
     finally:
         if ffmpeg_process.poll() is None:
             ffmpeg_process.terminate()
