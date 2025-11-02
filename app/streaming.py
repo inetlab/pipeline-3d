@@ -197,7 +197,7 @@ def stream_process_to_ffmpeg(
                     batch_tensor = torch.stack(batch_tensors).to(device)
 
                     # Inference with FP16
-                    with torch.cuda.amp.autocast():
+                    with torch.amp.autocast('cuda'):
                         depth_batch = model(batch_tensor)
 
                     # Upscale to original resolution
@@ -219,7 +219,9 @@ def stream_process_to_ffmpeg(
 
             # Step 2: Save depth maps
             for idx, depth in zip(frame_indices, depth_maps):
-                depth_arr = (depth.numpy() * 65535.0).astype('uint16')
+                depth_np = depth.numpy()
+                depth_np = np.clip(depth_np, 0.0, 1.0)  # Clamp to [0, 1]
+                depth_arr = (depth_np * 65535.0).astype('uint16')
                 Image.fromarray(depth_arr).save(depth_dir / f'{idx:06d}.png', compress_level=1)
 
             # Step 3: Synthesize right-eye views (in memory)
