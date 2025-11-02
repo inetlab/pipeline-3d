@@ -6,6 +6,7 @@ __pycache__/
 
 # Output files
 output_*.mp4
+out/
 
 # Data files
 data/
