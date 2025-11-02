@@ -56,8 +56,8 @@ def main():
     ap.add_argument('--device', type=str, default='cuda', help='Device: cuda or cpu')
     ap.add_argument('--streaming', action='store_true',
                     help='Streaming mode: pipe output to ffmpeg, only save depth maps (saves ~5x disk space)')
-    ap.add_argument('--chunk-size', type=int, default=200,
-                    help='Chunk size for streaming mode (frames per batch)')
+    ap.add_argument('--chunk-size', type=int, default=50,
+                    help='Chunk size for streaming mode (frames per chunk, lower = less RAM)')
     args = ap.parse_args()
 
     video = Path(args.input)
@@ -83,7 +83,7 @@ def main():
     # Streaming mode: pipe directly to ffmpeg, minimal disk usage
     if args.streaming:
         console.print(f"[bold cyan]Streaming mode enabled (chunk_size={args.chunk_size})")
-        console.print(f"[dim]Disk usage: ~3.4GB (only depth maps), RAM: controlled by chunk size")
+        console.print(f"[dim]Disk usage: ~3.4GB (only depth maps), RAM: fixed by chunk size")
 
         # Only need depth directory
         ensure_dir(ddir)

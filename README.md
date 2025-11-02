@@ -47,7 +47,7 @@ python -m app.main \
   --input data/long_video.mp4 \
   --output out/long_video_sbs.mp4 \
   --streaming \
-  --chunk-size 200 \
+  --chunk-size 50 \
   --batch-size 8 \
   --infer-res 1024
 ```
@@ -56,7 +56,8 @@ python -m app.main \
 - Пайп в ffmpeg, минимум дисковых операций
 - ~3.4GB диска для 843 кадров (только depth maps)
 - **~5x меньше места** vs classic mode
-- Фиксированное использование RAM
+- **Фиксированное использование RAM** (не зависит от длины видео)
+- Меньше `chunk-size` = меньше RAM, но медленнее
 
 ## Параметры
 
@@ -64,8 +65,8 @@ python -m app.main \
 |----------|----------|--------|
 | `--input` | Входное видео | - |
 | `--output` | Выходное SBS видео | - |
-| `--streaming` | Streaming mode (меньше диска) | false |
-| `--chunk-size` | Кадров в чанке (streaming) | 200 |
+| `--streaming` | Streaming mode (меньше диска + фикс RAM) | false |
+| `--chunk-size` | Кадров в чанке (streaming), ↓ = меньше RAM | 50 |
 | `--batch-size` | Батч для GPU inference | 8 |
 | `--infer-res` | Разрешение для inference | 1024 |
 | `--baseline-px` | Стерео baseline в пикселях | 32 |
@@ -141,9 +142,9 @@ Video → ffmpeg pipe → Chunks → [Depth → Stereo → SBS] → ffmpeg stdin
 python -m app.main -i data/short.mp4 -o out/short_sbs.mp4 \
   --batch-size 8 --infer-res 1024 --baseline-px 48
 
-# Длинное видео с экономией диска
+# Длинное видео с экономией диска и RAM
 python -m app.main -i data/long.mp4 -o out/long_sbs.mp4 \
-  --streaming --chunk-size 200 --batch-size 8
+  --streaming --chunk-size 50 --batch-size 8
 
 # Быстрая обработка (меньше качество)
 python -m app.main -i data/video.mp4 -o out/video_sbs.mp4 \
@@ -155,5 +156,7 @@ python -m app.main -i data/video.mp4 -o out/video_sbs.mp4 \
 - Python 3.10+
 - CUDA-совместимый GPU (рекомендуется)
 - ffmpeg
-- 16GB+ RAM (для 4K видео)
+- **RAM**:
+  - Classic mode: 16GB+ для 4K видео
+  - Streaming mode: 8GB+ (фиксированное, не зависит от длины)
 - Диск: см. таблицу выше
