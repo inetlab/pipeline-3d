@@ -54,6 +54,10 @@ def main():
     ap.add_argument('--tmp', type=str, default='tmp', help='Temporary directory')
     ap.add_argument('--no-inpaint', action='store_true', help='Skip LaMa inpainting (faster, more holes)')
     ap.add_argument('--device', type=str, default='cuda', help='Device: cuda or cpu')
+    ap.add_argument('--streaming', action='store_true',
+                    help='Streaming mode: pipe output to ffmpeg, only save depth maps (saves ~5x disk space)')
+    ap.add_argument('--chunk-size', type=int, default=200,
+                    help='Chunk size for streaming mode (frames per batch)')
     args = ap.parse_args()
 
     video = Path(args.input)
@@ -72,15 +76,49 @@ def main():
     console.print(f"Output: {outmp4}")
     console.print(f"Backend: {args.backend}, Batch: {args.batch_size}, Infer res: {args.infer_res}, Baseline: {args.baseline_px}px")
 
+    # Detect FPS
+    fps = args.fps if args.fps > 0 else get_video_fps(video)
+    console.print(f"FPS: {fps}")
+
+    # Streaming mode: pipe directly to ffmpeg, minimal disk usage
+    if args.streaming:
+        console.print(f"[bold cyan]Streaming mode enabled (chunk_size={args.chunk_size})")
+        console.print(f"[dim]Disk usage: ~3.4GB (only depth maps), RAM: controlled by chunk size")
+
+        # Only need depth directory
+        ensure_dir(ddir)
+        if ddir.exists():
+            shutil.rmtree(ddir)
+        ensure_dir(ddir)
+
+        from app.streaming import stream_process_to_ffmpeg
+
+        stream_process_to_ffmpeg(
+            video_path=video,
+            output_path=outmp4,
+            depth_dir=ddir,
+            baseline_px=args.baseline_px,
+            chunk_size=args.chunk_size,
+            device=args.device,
+            batch_size=args.batch_size,
+            infer_res=args.infer_res,
+            fps=fps
+        )
+
+        console.rule("[bold green]✓ Done!")
+        console.print(f"[green]Output: {outmp4.absolute()}")
+        console.print(f"[dim]Depth maps saved to: {ddir.absolute()}")
+        return
+
+    # Classic mode: save all intermediate frames
+    console.print(f"[bold yellow]Classic mode (saving intermediate frames)")
+    console.print(f"[dim]Disk usage: ~18GB for 843 frames")
+
     # Clean temp directories
     for p in [ldir, ddir, rdir, rfix, sbs]:
         if p.exists():
             shutil.rmtree(p)
         ensure_dir(p)
-
-    # Detect FPS
-    fps = args.fps if args.fps > 0 else get_video_fps(video)
-    console.print(f"FPS: {fps}")
 
     # Step 1: Extract frames
     console.rule("[bold]Step 1/5: Extract Frames")
